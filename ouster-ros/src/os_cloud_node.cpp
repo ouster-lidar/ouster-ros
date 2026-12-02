@@ -152,6 +152,13 @@ class OusterCloud : public OusterProcessingNodeBase {
                         zone_marker_pub->publish(zone_marker_handler(zone_status));
                     });
             } else {
+                // reset zone monitoring related resources in case sensor_info changed
+                // disabling zone monitoring.
+                zone_packet_sub.reset();
+                zone_packet_handler = nullptr;
+                zone_marker_handler = nullptr;
+                zone_pub.reset();
+                zone_marker_pub.reset();
                 RCLCPP_INFO(get_logger(),
                     "zone monitoring is not enabled on the sensor, "
                     "no zone messages will be published");
