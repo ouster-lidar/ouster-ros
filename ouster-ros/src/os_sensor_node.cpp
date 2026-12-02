@@ -1130,6 +1130,35 @@ bool OusterSensor::configure_sensor(
     return true;
 }
 
+namespace {
+// Compares a locally supplied zone set against the one active on the sensor.
+// ZoneSet::operator== can't be used directly: when given an STL only zone set
+// the sensor renders and stores a ZRB per zone, so the active config always
+// carries ZRBs the local one lacks. ZRBs are therefore only compared when the
+// local zone set provides them.
+bool same_zone_set(const ouster::sdk::core::ZoneSet& local,
+                   const ouster::sdk::core::ZoneSet& active) {
+    if (local.zones.size() != active.zones.size() ||
+        local.power_on_live_ids != active.power_on_live_ids ||
+        local.sensor_to_body_transform != active.sensor_to_body_transform ||
+        local.label != active.label)
+        return false;
+
+    for (const auto& kv : local.zones) {
+        auto it = active.zones.find(kv.first);
+        if (it == active.zones.end()) return false;
+        const auto& lz = kv.second;
+        const auto& az = it->second;
+        if (lz.point_count != az.point_count ||
+            lz.frame_count != az.frame_count || lz.mode != az.mode ||
+            lz.label != az.label || lz.stl != az.stl)
+            return false;
+        if (lz.zrb && lz.zrb != az.zrb) return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool OusterSensor::upload_zone_monitor_config(const std::string& hostname,
                                               const std::string& zip_file) {
     auto zip_bytes = impl::read_binary_file(zip_file);
@@ -1142,6 +1171,30 @@ bool OusterSensor::upload_zone_monitor_config(const std::string& hostname,
 
     try {
         auto http_client = ouster::sdk::sensor::SensorHttp::create(hostname);
+
+        // skip the upload (and the sensor reinitialize that comes with it)
+        // when the sensor already runs the same zone monitor configuration
+        try {
+            ouster::sdk::core::ZoneSet local_zone_set(zip_bytes);
+            ouster::sdk::core::ZoneSet active_zone_set(
+                http_client->get_zone_monitor_config_zip(false));
+            if (same_zone_set(local_zone_set, active_zone_set)) {
+                RCLCPP_INFO_STREAM(
+                    get_logger(),
+                    "Sensor " << hostname
+                              << " already has the zone monitor configuration "
+                                 "in "
+                              << zip_file << ", skipping upload");
+                return true;
+            }
+        } catch (const std::exception& e) {
+            // e.g. no active config on the sensor yet [404]; just upload
+            RCLCPP_DEBUG_STREAM(
+                get_logger(),
+                "couldn't compare against the sensor's active zone monitor "
+                "configuration, details: " << e.what());
+        }
+
         RCLCPP_INFO_STREAM(get_logger(),
                            "Uploading zone monitor configuration from "
                                << zip_file << " to sensor " << hostname
