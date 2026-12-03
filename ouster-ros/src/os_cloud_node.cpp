@@ -12,6 +12,7 @@
 #include "ouster_ros/os_ros.h"
 // clang-format on
 
+#include <chrono>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
@@ -26,12 +27,15 @@
 #include "laser_scan_processor.h"
 #include "point_cloud_processor_factory.h"
 #include "telemetry_handler.h"
+#include "zone_packet_handler.h"
+#include "zone_marker_handler.h"
 
 namespace ouster_ros {
 
 using ouster_sensor_msgs::msg::PacketMsg;
 using ouster::sdk::core::ImuPacket;
 using ouster::sdk::core::LidarPacket;
+using ouster::sdk::core::ZonePacket;
 
 class OusterCloud : public OusterProcessingNodeBase {
    public:
@@ -113,16 +117,52 @@ class OusterCloud : public OusterProcessingNodeBase {
                     if (imu_packet_handler) {
                         // TODO[UN]: this is not ideal since we can't reuse the msg buffer
                         // Need to redefine the Packet object and allow use of array_views
-                        ImuPacket imu_packet(msg->buf.size());
-                        imu_packet.format = packet_format;
+                        ImuPacket imu_packet(packet_format);
                         imu_packet.host_timestamp = static_cast<uint64_t>(now().nanoseconds());
-                        memcpy(imu_packet.buf.data(), msg->buf.data(), msg->buf.size());
+                        imu_packet.buf.assign(msg->buf.begin(), msg->buf.end());
                         auto imu_msgs = imu_packet_handler(imu_packet);
                         for (const auto& imu_msg : imu_msgs) {
                             imu_pub->publish(imu_msg);
                         }
                     }
                 });
+        }
+
+        if (impl::check_token(tokens, "ZONE")) {
+            if (info.format.zone_monitoring_enabled) {
+                zone_pub = create_publisher<ouster_sensor_msgs::msg::ZoneStatus>(
+                    "zone", selected_qos);
+                zone_marker_pub =
+                    create_publisher<visualization_msgs::msg::MarkerArray>(
+                        "zone_markers", selected_qos);
+                zone_packet_handler = ZonePacketHandler::create(
+                    info, tf_bcast.sensor_frame_id(), timestamp_mode,
+                    static_cast<int64_t>(ptp_utc_tai_offset * 1e+9));
+                zone_marker_handler = ZoneMarkerHandler::create(
+                    info, tf_bcast.sensor_frame_id());
+                zone_packet_sub = create_subscription<PacketMsg>(
+                    "zone_packets", rclcpp::QoS(selected_qos).keep_last(1),
+                    [this](const PacketMsg::ConstSharedPtr msg) {
+                        // TODO[UN]: this is not ideal since we can't reuse the msg buffer
+                        // Need to redefine the Packet object and allow use of array_views
+                        ZonePacket zone_packet(packet_format);
+                        zone_packet.host_timestamp = static_cast<uint64_t>(now().nanoseconds());
+                        zone_packet.buf.assign(msg->buf.begin(), msg->buf.end());
+                        auto zone_status = zone_packet_handler(zone_packet);
+                        zone_pub->publish(zone_status);
+                        zone_marker_pub->publish(zone_marker_handler(zone_status));
+                    });
+            } else {
+                // reset zone monitoring related resources in case sensor_info changed
+                // disabling zone monitoring.
+                zone_packet_sub.reset();
+                zone_packet_handler = nullptr;
+                zone_pub.reset();
+                retire_zone_markers();
+                RCLCPP_INFO(get_logger(),
+                    "zone monitoring is not enabled on the sensor, "
+                    "no zone messages will be published");
+            }
         }
 
         auto min_scan_valid_columns_ratio = get_parameter("min_scan_valid_columns_ratio").as_double();
@@ -133,7 +173,7 @@ class OusterCloud : public OusterProcessingNodeBase {
 
         int num_returns = info.num_returns();
 
-        std::vector<LidarScanProcessor> processors;
+        std::vector<LidarFrameProcessor> processors;
 
         if (impl::check_token(tokens, "PCL")) {
             lidar_pubs.resize(num_returns);
@@ -242,10 +282,9 @@ class OusterCloud : public OusterProcessingNodeBase {
                 [this](const PacketMsg::ConstSharedPtr msg) {
                     // TODO[UN]: this is not ideal since we can't reuse the msg buffer
                     // Need to redefine the Packet object and allow use of array_views
-                    LidarPacket lidar_packet(msg->buf.size());
-                    lidar_packet.format = packet_format;
+                    LidarPacket lidar_packet(packet_format);
                     lidar_packet.host_timestamp = static_cast<uint64_t>(now().nanoseconds());
-                    memcpy(lidar_packet.buf.data(), msg->buf.data(), msg->buf.size());
+                    lidar_packet.buf.assign(msg->buf.begin(), msg->buf.end());
 
                     if (telemetry_handler) {
                         auto telemetry = telemetry_handler(lidar_packet);
@@ -260,6 +299,26 @@ class OusterCloud : public OusterProcessingNodeBase {
     }
 
    private:
+    // Markers have no lifetime, so when zone monitoring gets disabled the last
+    // published geometry would stay in RViz forever. Publish the DELETE
+    // markers produced by the handler for an empty ZoneStatus, then keep the
+    // publisher alive for a short grace period so they can be delivered
+    // before it is destroyed.
+    void retire_zone_markers() {
+        if (zone_marker_pub && zone_marker_handler) {
+            zone_marker_pub->publish(
+                zone_marker_handler(ouster_sensor_msgs::msg::ZoneStatus()));
+            retiring_zone_marker_pub = std::move(zone_marker_pub);
+            if (retire_timer) retire_timer->cancel();
+            retire_timer = create_wall_timer(std::chrono::seconds(1), [this]() {
+                retire_timer->cancel();
+                retiring_zone_marker_pub.reset();
+            });
+        }
+        zone_marker_pub.reset();
+        zone_marker_handler = nullptr;
+    }
+
     rclcpp::Subscription<PacketMsg>::SharedPtr imu_packet_sub;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub;
 
@@ -276,6 +335,16 @@ class OusterCloud : public OusterProcessingNodeBase {
 
     rclcpp::Publisher<ouster_sensor_msgs::msg::Telemetry>::SharedPtr telemetry_pub;
     TelemetryHandler::HandlerType telemetry_handler;
+
+    rclcpp::Subscription<PacketMsg>::SharedPtr zone_packet_sub;
+    rclcpp::Publisher<ouster_sensor_msgs::msg::ZoneStatus>::SharedPtr zone_pub;
+    ZonePacketHandler::HandlerType zone_packet_handler;
+
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr zone_marker_pub;
+    ZoneMarkerHandler::HandlerType zone_marker_handler;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+        retiring_zone_marker_pub;
+    rclcpp::TimerBase::SharedPtr retire_timer;
 };
 
 }  // namespace ouster_ros
