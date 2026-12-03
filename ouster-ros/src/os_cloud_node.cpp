@@ -12,6 +12,7 @@
 #include "ouster_ros/os_ros.h"
 // clang-format on
 
+#include <chrono>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
@@ -156,9 +157,8 @@ class OusterCloud : public OusterProcessingNodeBase {
                 // disabling zone monitoring.
                 zone_packet_sub.reset();
                 zone_packet_handler = nullptr;
-                zone_marker_handler = nullptr;
                 zone_pub.reset();
-                zone_marker_pub.reset();
+                retire_zone_markers();
                 RCLCPP_INFO(get_logger(),
                     "zone monitoring is not enabled on the sensor, "
                     "no zone messages will be published");
@@ -299,6 +299,26 @@ class OusterCloud : public OusterProcessingNodeBase {
     }
 
    private:
+    // Markers have no lifetime, so when zone monitoring gets disabled the last
+    // published geometry would stay in RViz forever. Publish the DELETE
+    // markers produced by the handler for an empty ZoneStatus, then keep the
+    // publisher alive for a short grace period so they can be delivered
+    // before it is destroyed.
+    void retire_zone_markers() {
+        if (zone_marker_pub && zone_marker_handler) {
+            zone_marker_pub->publish(
+                zone_marker_handler(ouster_sensor_msgs::msg::ZoneStatus()));
+            retiring_zone_marker_pub = std::move(zone_marker_pub);
+            if (retire_timer) retire_timer->cancel();
+            retire_timer = create_wall_timer(std::chrono::seconds(1), [this]() {
+                retire_timer->cancel();
+                retiring_zone_marker_pub.reset();
+            });
+        }
+        zone_marker_pub.reset();
+        zone_marker_handler = nullptr;
+    }
+
     rclcpp::Subscription<PacketMsg>::SharedPtr imu_packet_sub;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub;
 
@@ -322,6 +342,9 @@ class OusterCloud : public OusterProcessingNodeBase {
 
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr zone_marker_pub;
     ZoneMarkerHandler::HandlerType zone_marker_handler;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+        retiring_zone_marker_pub;
+    rclcpp::TimerBase::SharedPtr retire_timer;
 };
 
 }  // namespace ouster_ros
