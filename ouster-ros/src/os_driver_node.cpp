@@ -309,9 +309,8 @@ class OusterDriver : public OusterSensor {
         imu_packet_handler = nullptr;
         lidar_packet_handler = nullptr;
         zone_packet_handler = nullptr;
-        zone_marker_handler = nullptr;
         zone_pub.reset();
-        zone_marker_pub.reset();
+        retire_zone_markers();
         imu_pub.reset();
         for (auto p : lidar_pubs) p.reset();
         for (auto p : scan_pubs) p.reset();
@@ -320,6 +319,33 @@ class OusterDriver : public OusterSensor {
     }
 
    private:
+    // Markers have no lifetime, so tearing down zone monitoring would leave
+    // the last published geometry in RViz forever. Publish the DELETE markers
+    // produced by the handler for an empty ZoneStatus, then keep the publisher
+    // alive for a short grace period so they can be delivered before it is
+    // destroyed.
+    void retire_zone_markers() {
+        if (zone_marker_pub && zone_marker_handler) {
+            // cleanup() runs after the node was deactivated, at which point a
+            // lifecycle publisher silently drops messages; re-enable it just
+            // for the final delete.
+            if (auto lc_pub = std::dynamic_pointer_cast<
+                    rclcpp_lifecycle::LifecyclePublisher<
+                        visualization_msgs::msg::MarkerArray>>(zone_marker_pub))
+                lc_pub->on_activate();
+            zone_marker_pub->publish(
+                zone_marker_handler(ouster_sensor_msgs::msg::ZoneStatus()));
+            retiring_zone_marker_pub = std::move(zone_marker_pub);
+            if (retire_timer) retire_timer->cancel();
+            retire_timer = create_wall_timer(std::chrono::seconds(1), [this]() {
+                retire_timer->cancel();
+                retiring_zone_marker_pub.reset();
+            });
+        }
+        zone_marker_pub.reset();
+        zone_marker_handler = nullptr;
+    }
+
     OusterStaticTransformsBroadcaster<rclcpp_lifecycle::LifecycleNode> tf_bcast;
 
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub;
@@ -343,6 +369,9 @@ class OusterDriver : public OusterSensor {
 
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr zone_marker_pub;
     ZoneMarkerHandler::HandlerType zone_marker_handler;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+        retiring_zone_marker_pub;
+    rclcpp::TimerBase::SharedPtr retire_timer;
 };
 
 }  // namespace ouster_ros
