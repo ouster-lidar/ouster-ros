@@ -97,9 +97,14 @@ set(ouster_ros_library_deps
   tf2_eigen
 )
 
-ament_target_dependencies(ouster_ros_library
-  ${ouster_ros_library_deps}
-)
+target_link_libraries(ouster_ros_library
+  rclcpp::rclcpp
+  ${sensor_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ${ouster_sensor_msgs_TARGETS}
+  pcl_conversions::pcl_conversions
+  tf2::tf2
+  tf2_eigen::tf2_eigen)
 
 target_link_libraries(ouster_ros_library
   # PUBLIC (unsupported)
@@ -125,16 +130,20 @@ function(create_ros2_component
       "OUSTER_ROS_BUILDING_DLL"
   )
 
-  ament_target_dependencies(${component_lib_name}
-    rclcpp
-    class_loader
-    rclcpp_components
-    rclcpp_lifecycle
-    std_msgs
-    sensor_msgs
-    geometry_msgs
-    ${additional_dependencies}
-  )
+  set(_additional_targets)
+  foreach(_dep IN LISTS additional_dependencies)
+    list(APPEND _additional_targets ${${_dep}_TARGETS})
+  endforeach()
+
+  target_link_libraries(${component_lib_name}
+    rclcpp::rclcpp
+    class_loader::class_loader
+    ${rclcpp_components_TARGETS}
+    rclcpp_lifecycle::rclcpp_lifecycle
+    ${std_msgs_TARGETS}
+    ${sensor_msgs_TARGETS}
+    ${geometry_msgs_TARGETS}
+    ${_additional_targets})
 
   target_link_libraries(${component_lib_name}
     ouster_ros_library
@@ -217,10 +226,9 @@ if(BUILD_TESTING)
     test/point_transform_test.cpp
     test/point_cloud_compose_test.cpp
   )
-  ament_target_dependencies(${PROJECT_NAME}_test
-    rclcpp
-    ouster_sensor_msgs
-  )
+  target_link_libraries(${PROJECT_NAME}_test
+    rclcpp::rclcpp
+    ${ouster_sensor_msgs_TARGETS})
   target_include_directories(${PROJECT_NAME}_test PUBLIC
     ${_ouster_ros_INCLUDE_DIRS}
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
